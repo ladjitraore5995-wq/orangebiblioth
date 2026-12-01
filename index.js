@@ -1,9 +1,6 @@
 var __defProp = Object.defineProperty;
 var __name = (target, value) => __defProp(target, "name", { value, configurable: true });
 
-// ====================================================================
-// 1. CONFIGURATION ET ENDPOINTS (MODE PRODUCTION MALI)
-// ====================================================================
 var CONFIG = {
   FIREBASE_PROJECT_ID: "lt-coaching",
   JWKS_URL: "https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com",
@@ -12,59 +9,27 @@ var CONFIG = {
   MAX_DOCUMENTS: 50,
   MAX_FILE_SIZE: 100 * 1024 * 1024,
   PDF_MIME_TYPE: "application/pdf",
-  WORKER_MOUNT_PATH: "/w5"
+  VAT_DIVISOR: 1.18,
+  AUTHOR_SHARE_RATE: 0.70,
+  ADMIN_EMAILS: [
+    "ladjitraore5995@gmail.com",
+    "fatmariamtraore95@gmail.com"
+  ]
 };
-
-// Comptes administrateurs autorisés à voir tous les auteurs et les reversements
-var ADMIN_EMAILS = [
-  "ladjitraore5995@gmail.com",
-  "fatmariamtraore95@gmail.com"
-];
-
-// Endpoints Orange Money WebPayment API - Production Mali (/ml/)
-var ORANGE_OAUTH_API = "https://api.orange.com/oauth/v3/token";
-var ORANGE_WEBPAY_API = "https://api.orange.com/orange-money-webpay/ml/v1/webpayment";
-var ORANGE_STATUS_API = "https://api.orange.com/orange-money-webpay/ml/v1/transactionstatus";
-
-var ALLOWED_ORIGINS = [
-  "https://ika-book.com",
-  "https://www.ika-book.com",
-  "https://lt-coaching-biblio.pages.dev"
-];
 
 var cachedJwks = null;
 var cachedJwksTime = 0;
+var schemaInitialized = false;
+var payoutsSchemaInitialized = false;
 var encoder = new TextEncoder();
 var decoder = new TextDecoder();
 
-// Construit l'URL de base du Worker en conservant le préfixe /w5 si présent
-function getWorkerBaseUrl(request) {
-  const url = new URL(request.url);
-  const prefix = url.pathname === CONFIG.WORKER_MOUNT_PATH || url.pathname.startsWith(`${CONFIG.WORKER_MOUNT_PATH}/`)
-    ? CONFIG.WORKER_MOUNT_PATH
-    : "";
-  return `${url.origin}${prefix}`;
-}
-__name(getWorkerBaseUrl, "getWorkerBaseUrl");
-
-// ====================================================================
-// 2. CLASSES D'ERREURS & HELPER RESPONSES (FILTRAGE STRICT)
-// ====================================================================
-class AuthError extends Error {
-  constructor(message = "Authentification requise ou session expirée.") {
-    super(message);
-    this.name = "AuthError";
-  }
-}
-__name(AuthError, "AuthError");
-
+// Autorise toutes les origines (*) et les en-têtes de cache pour éviter les blocages CORS
 function getCorsHeaders(request) {
-  const origin = request?.headers?.get("Origin") || "";
-  const allowedOrigin = ALLOWED_ORIGINS.includes(origin) ? origin : ALLOWED_ORIGINS[1];
   return {
-    "Access-Control-Allow-Origin": allowedOrigin,
-    "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-    "Access-Control-Allow-Headers": "Content-Type, Authorization, x-server-key",
+    "Access-Control-Allow-Origin": "*",
+    "Access-Control-Allow-Methods": "GET, POST, OPTIONS, PUT, DELETE",
+    "Access-Control-Allow-Headers": "Content-Type, Authorization, x-server-key, Cache-Control, Pragma",
     "Access-Control-Max-Age": "86400"
   };
 }
@@ -81,98 +46,82 @@ __name(handleOptions, "handleOptions");
 function json(request, data, status = 200) {
   return new Response(JSON.stringify(data), {
     status,
-    headers: {
-      ...getCorsHeaders(request),
-      "Content-Type": "application/json",
-      "X-Content-Type-Options": "nosniff"
-    }
+    headers: { ...getCorsHeaders(request), "Content-Type": "application/json" }
   });
 }
 __name(json, "json");
 
-function success(request, data = {}) {
-  return json(request, data, 200);
-}
+function success(request, data = {}) { return json(request, data, 200); }
 __name(success, "success");
 
-function created(request, data = {}) {
-  return json(request, data, 201);
-}
+function created(request, data = {}) { return json(request, data, 201); }
 __name(created, "created");
 
-function badRequest(request, message = "Requête invalide.") {
-  return json(request, { success: false, error: message }, 400);
-}
+function badRequest(request, message) { return json(request, { success: false, error: message }, 400); }
 __name(badRequest, "badRequest");
 
-function unauthorized(request, message = "Authentification requise ou session expirée.") {
-  return json(request, { success: false, error: message }, 401);
-}
+function unauthorized(request, message) { return json(request, { success: false, error: message }, 401); }
 __name(unauthorized, "unauthorized");
 
-function forbidden(request, message = "Accès refusé.") {
-  return json(request, { success: false, error: message }, 403);
-}
+function forbidden(request, message) { return json(request, { success: false, error: message }, 403); }
 __name(forbidden, "forbidden");
 
-function notFound(request, message = "Ressource introuvable.") {
-  return json(request, { success: false, error: message }, 404);
-}
+function notFound(request, message) { return json(request, { success: false, error: message }, 404); }
 __name(notFound, "notFound");
 
-// Filtre centralisé : ne renvoie JAMAIS error.message, stack trace ou erreur SQL au client
 function serverError(request, error) {
-  if (error instanceof AuthError) {
-    return unauthorized(request, error.message);
-  }
-
-  console.error("[INTERNAL_SERVER_ERROR]", {
-    name: error?.name || "Error",
-    message: error?.message || String(error),
-    stack: error?.stack || null
-  });
-
-  return json(
-    request,
-    {
-      success: false,
-      error: "Une erreur interne est survenue. Veuillez réessayer ultérieurement."
-    },
-    500
-  );
+  console.error(error);
+  return json(request, { success: false, error: error.message }, 500);
 }
 __name(serverError, "serverError");
 
-// ====================================================================
-// 3. ENCODAGE / CHIFFREMENT CRYPTO
-// ====================================================================
+function authError(message) {
+  const err = new Error(message);
+  err.isAuthError = true;
+  return err;
+}
+__name(authError, "authError");
+
+function isAdminEmail(email) {
+  if (!email) return false;
+  const normalized = String(email).toLowerCase().trim();
+  return CONFIG.ADMIN_EMAILS.some((adminEmail) => adminEmail.toLowerCase().trim() === normalized);
+}
+__name(isAdminEmail, "isAdminEmail");
+
+// Détecte le préfixe /w5 (même si une règle Cloudflare le retire avant d'atteindre le Worker)
+function getBasePath(url) {
+  if (url.pathname.startsWith("/w5")) return "/w5";
+  if (url.hostname === "www.ika-book.com" || url.hostname === "ika-book.com") return "/w5";
+  return "";
+}
+__name(getBasePath, "getBasePath");
+
+// Calcule exactement 70 % du prix hors taxes (HT) avec TVA de 18 %
+function calculateAuthorRevenue(rawPrice) {
+  const priceTTC = Number(String(rawPrice || 0).replace(/[^0-9]/g, "")) || 0;
+  if (priceTTC <= 0) return 0;
+  return Math.round((priceTTC / CONFIG.VAT_DIVISOR) * CONFIG.AUTHOR_SHARE_RATE);
+}
+__name(calculateAuthorRevenue, "calculateAuthorRevenue");
+
 function base64UrlDecode(str) {
   let padded = str.replace(/-/g, "+").replace(/_/g, "/");
-  while (padded.length % 4) {
-    padded += "=";
-  }
+  while (padded.length % 4) padded += "=";
   return atob(padded);
 }
 __name(base64UrlDecode, "base64UrlDecode");
 
-function toBase64(bytes) {
-  return btoa(String.fromCharCode(...bytes));
-}
+function toBase64(bytes) { return btoa(String.fromCharCode(...bytes)); }
 __name(toBase64, "toBase64");
 
-function fromBase64(base64) {
-  return Uint8Array.from(atob(base64), (c) => c.charCodeAt(0));
-}
+function fromBase64(base64) { return Uint8Array.from(atob(base64), (c) => c.charCodeAt(0)); }
 __name(fromBase64, "fromBase64");
 
-function generateDocumentId() {
-  return `doc_${Date.now()}_${crypto.randomUUID()}`;
-}
+function generateDocumentId() { return `doc_${Date.now()}_${crypto.randomUUID()}`; }
 __name(generateDocumentId, "generateDocumentId");
 
-function generateFileName(documentId) {
-  return `${documentId}.pdf`;
-}
+function generateFileName(documentId) { return `${documentId}.pdf`; }
 __name(generateFileName, "generateFileName");
 
 function addMonths(months) {
@@ -183,38 +132,161 @@ function addMonths(months) {
 __name(addMonths, "addMonths");
 
 function isPdf(file) {
-  return file && file.type === CONFIG.PDF_MIME_TYPE;
+  return file.type === CONFIG.PDF_MIME_TYPE || (file.name && file.name.toLowerCase().endsWith(".pdf"));
 }
 __name(isPdf, "isPdf");
 
-function isValidFileSize(file) {
-  return file && file.size > 0 && file.size <= CONFIG.MAX_FILE_SIZE;
-}
+function isValidFileSize(file) { return file.size <= CONFIG.MAX_FILE_SIZE; }
 __name(isValidFileSize, "isValidFileSize");
 
-async function getMasterKey(secretKey) {
-  if (!secretKey) {
-    throw new Error("APP_SECRET_KEY manquante dans l'environnement.");
+// Calcule les clés de période quotidienne (YYYY-MM-DD) et mensuelle (YYYY-MM-16)
+function getPayoutPeriodKeys(isoDateStr) {
+  const d = new Date(isoDateStr || Date.now());
+  const validDate = isNaN(d.getTime()) ? new Date() : d;
+
+  const year = validDate.getUTCFullYear();
+  const month = validDate.getUTCMonth();
+  const day = validDate.getUTCDate();
+
+  const dailyKey = `${year}-${String(month + 1).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
+
+  // Cycle arrêté le 15 à 23h59 UTC -> virement le 16 du mois courant (si jour <= 15) ou du mois suivant (si jour >= 16)
+  const payoutDate = day >= 16
+    ? new Date(Date.UTC(year, month + 1, 16))
+    : new Date(Date.UTC(year, month, 16));
+
+  const monthlyKey = `${payoutDate.getUTCFullYear()}-${String(payoutDate.getUTCMonth() + 1).padStart(2, "0")}-16`;
+  return { dailyKey, monthlyKey };
+}
+__name(getPayoutPeriodKeys, "getPayoutPeriodKeys");
+
+// Migration automatique douce des colonnes d'extrait et de date de publication dans D1
+async function ensureDocumentsSchema(env) {
+  if (schemaInitialized) return;
+  try {
+    const { results } = await env.DB.prepare(`PRAGMA table_info(documents)`).all();
+    const existingCols = new Set((results || []).map((col) => col.name));
+
+    if (!existingCols.has("previewFileName")) {
+      await env.DB.prepare(`ALTER TABLE documents ADD COLUMN previewFileName TEXT`).run();
+    }
+    if (!existingCols.has("totalPages")) {
+      await env.DB.prepare(`ALTER TABLE documents ADD COLUMN totalPages INTEGER DEFAULT 0`).run();
+    }
+    if (!existingCols.has("previewPages")) {
+      await env.DB.prepare(`ALTER TABLE documents ADD COLUMN previewPages INTEGER DEFAULT 0`).run();
+    }
+    if (!existingCols.has("publicationDate")) {
+      await env.DB.prepare(`ALTER TABLE documents ADD COLUMN publicationDate TEXT`).run();
+    }
+    schemaInitialized = true;
+  } catch (err) {
+    console.warn("Vérification du schéma documents ignorée :", err.message);
   }
+}
+__name(ensureDocumentsSchema, "ensureDocumentsSchema");
+
+// Enregistre ou incrémente une vente dans la table payouts (daily et monthly)
+async function upsertPayoutLine(env, { periodType, periodKey, authorName, authorPhone, operator, amount, updatedAt }) {
+  await env.DB.prepare(
+    `INSERT INTO payouts (period_type, period_key, author_name, author_phone, operator, sales_count, total_amount, updated_at)
+     VALUES (?, ?, ?, ?, ?, 1, ?, ?)
+     ON CONFLICT(period_type, period_key, author_phone) DO UPDATE SET
+       author_name = COALESCE(NULLIF(excluded.author_name, ''), payouts.author_name),
+       operator = COALESCE(NULLIF(excluded.operator, ''), payouts.operator),
+       sales_count = payouts.sales_count + 1,
+       total_amount = payouts.total_amount + excluded.total_amount,
+       updated_at = excluded.updated_at`
+  ).bind(
+    periodType,
+    periodKey,
+    authorName || "Auteur",
+    authorPhone || "Non renseigné",
+    operator || "-",
+    amount,
+    updatedAt
+  ).run();
+}
+__name(upsertPayoutLine, "upsertPayoutLine");
+
+// Initialise la table payouts dans D1 et synchronise l'historique si elle est vide
+async function ensurePayoutsSchema(env) {
+  if (payoutsSchemaInitialized) return;
+  try {
+    await env.DB.prepare(
+      `CREATE TABLE IF NOT EXISTS payouts (
+        period_type TEXT NOT NULL,
+        period_key TEXT NOT NULL,
+        author_name TEXT,
+        author_phone TEXT NOT NULL,
+        operator TEXT,
+        sales_count INTEGER DEFAULT 0,
+        total_amount INTEGER DEFAULT 0,
+        updated_at TEXT,
+        PRIMARY KEY (period_type, period_key, author_phone)
+      )`
+    ).run();
+
+    const countRow = await env.DB.prepare(`SELECT COUNT(*) AS cnt FROM payouts`).first();
+    if (!countRow || Number(countRow.cnt) === 0) {
+      const { results: docs } = await env.DB.prepare(
+        `SELECT id, author, brutPrice, price, secretAuthorPhone, secretMobileMoneyOperator, userId FROM documents`
+      ).all();
+      const docMap = (docs || []).reduce((acc, d) => { acc[d.id] = d; return acc; }, {});
+
+      const { results: allPaniers } = await env.DB.prepare(`SELECT achats FROM paniers`).all();
+      for (const panier of allPaniers || []) {
+        if (!panier.achats) continue;
+        const achats = typeof panier.achats === "string" ? JSON.parse(panier.achats) : panier.achats;
+        for (const [docId, data] of Object.entries(achats)) {
+          const doc = docMap[docId];
+          if (!doc) continue;
+          const partAuteur = calculateAuthorRevenue(doc.brutPrice || doc.price);
+          if (partAuteur <= 0) continue;
+
+          const purchaseDate = data.purchaseDate || new Date().toISOString();
+          const { dailyKey, monthlyKey } = getPayoutPeriodKeys(purchaseDate);
+          const phoneKey = doc.secretAuthorPhone || doc.userId || "Non renseigné";
+
+          await upsertPayoutLine(env, {
+            periodType: "daily",
+            periodKey: dailyKey,
+            authorName: doc.author,
+            authorPhone: phoneKey,
+            operator: doc.secretMobileMoneyOperator,
+            amount: partAuteur,
+            updatedAt: purchaseDate
+          });
+          await upsertPayoutLine(env, {
+            periodType: "monthly",
+            periodKey: monthlyKey,
+            authorName: doc.author,
+            authorPhone: phoneKey,
+            operator: doc.secretMobileMoneyOperator,
+            amount: partAuteur,
+            updatedAt: purchaseDate
+          });
+        }
+      }
+    }
+
+    payoutsSchemaInitialized = true;
+  } catch (err) {
+    console.warn("Vérification du schéma payouts ignorée :", err.message);
+  }
+}
+__name(ensurePayoutsSchema, "ensurePayoutsSchema");
+
+async function getMasterKey(secretKey) {
   const hash = await crypto.subtle.digest("SHA-256", encoder.encode(secretKey));
-  return crypto.subtle.importKey(
-    "raw",
-    hash,
-    { name: "AES-GCM" },
-    false,
-    ["encrypt", "decrypt"]
-  );
+  return crypto.subtle.importKey("raw", hash, { name: "AES-GCM" }, false, ["encrypt", "decrypt"]);
 }
 __name(getMasterKey, "getMasterKey");
 
 async function encryptDocumentKey(documentKey, secretKey) {
   const masterKey = await getMasterKey(secretKey);
   const iv = crypto.getRandomValues(new Uint8Array(12));
-  const encrypted = await crypto.subtle.encrypt(
-    { name: "AES-GCM", iv },
-    masterKey,
-    encoder.encode(documentKey)
-  );
+  const encrypted = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, masterKey, encoder.encode(documentKey));
   const combined = new Uint8Array(iv.length + encrypted.byteLength);
   combined.set(iv);
   combined.set(new Uint8Array(encrypted), iv.length);
@@ -227,25 +299,16 @@ async function decryptDocumentKey(encryptedKey, secretKey) {
   const combined = fromBase64(encryptedKey);
   const iv = combined.slice(0, 12);
   const data = combined.slice(12);
-  const decrypted = await crypto.subtle.decrypt(
-    { name: "AES-GCM", iv },
-    masterKey,
-    data
-  );
+  const decrypted = await crypto.subtle.decrypt({ name: "AES-GCM", iv }, masterKey, data);
   return decoder.decode(decrypted);
 }
 __name(decryptDocumentKey, "decryptDocumentKey");
 
-// ====================================================================
-// 4. AUTHENTIFICATION FIREBASE JWT (VERIFICATION SYSTÉMATIQUE)
-// ====================================================================
 async function getJwks() {
   const now = Date.now();
   if (!cachedJwks || now - cachedJwksTime > CONFIG.JWKS_CACHE_DURATION) {
     const response = await fetch(CONFIG.JWKS_URL);
-    if (!response.ok) {
-      throw new Error(`Échec récupération JWKS (${response.status})`);
-    }
+    if (!response.ok) throw new Error("Impossible de récupérer les clés Firebase.");
     cachedJwks = await response.json();
     cachedJwksTime = now;
   }
@@ -255,170 +318,71 @@ __name(getJwks, "getJwks");
 
 async function verifyFirebaseToken(request) {
   const authorization = request.headers.get("Authorization");
-
   if (!authorization || !authorization.startsWith("Bearer ")) {
-    throw new AuthError("Jeton d'authentification manquant ou invalide.");
+    throw authError("Token d'authentification manquant ou mal formaté.");
   }
-
   const token = authorization.substring(7).trim();
   if (!token || token === "null" || token === "undefined") {
-    throw new AuthError("Jeton d'authentification manquant ou invalide.");
+    throw authError("Token vide.");
   }
 
   const parts = token.split(".");
-  if (parts.length !== 3) {
-    throw new AuthError("Jeton d'authentification invalide.");
-  }
+  if (parts.length !== 3) throw authError("JWT mal formaté.");
 
-  let header;
-  let payload;
-  let signatureBytes;
-  try {
-    header = JSON.parse(base64UrlDecode(parts[0]));
-    payload = JSON.parse(base64UrlDecode(parts[1]));
-    signatureBytes = Uint8Array.from(base64UrlDecode(parts[2]), (c) => c.charCodeAt(0));
-  } catch (e) {
-    throw new AuthError("Jeton d'authentification mal formé.");
-  }
-
+  const header = JSON.parse(base64UrlDecode(parts[0]));
+  const payload = JSON.parse(base64UrlDecode(parts[1]));
   const now = Math.floor(Date.now() / 1000);
-  if (typeof payload.exp !== "number" || payload.exp <= now) {
-    throw new AuthError("Session expirée. Veuillez vous reconnecter.");
-  }
-  if (payload.aud !== CONFIG.FIREBASE_PROJECT_ID) {
-    throw new AuthError("Jeton d'authentification non autorisé.");
-  }
-  if (payload.iss !== `https://securetoken.google.com/${CONFIG.FIREBASE_PROJECT_ID}`) {
-    throw new AuthError("Jeton d'authentification non autorisé.");
-  }
 
-  const uid = payload.user_id || payload.sub;
-  if (!uid || typeof uid !== "string") {
-    throw new AuthError("Identifiant utilisateur introuvable dans le jeton.");
-  }
+  if (payload.exp < now) throw authError("Token expiré.");
+  if (payload.aud !== CONFIG.FIREBASE_PROJECT_ID) throw authError("Audience invalide.");
 
   const jwks = await getJwks();
   const jwk = jwks.keys.find((key) => key.kid === header.kid);
-  if (!jwk) {
-    throw new AuthError("Signature du jeton impossible à vérifier.");
-  }
+  if (!jwk) throw authError("Clé publique introuvable.");
 
-  const publicKey = await crypto.subtle.importKey(
-    "jwk",
-    jwk,
-    { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" },
-    false,
-    ["verify"]
-  );
-
+  const publicKey = await crypto.subtle.importKey("jwk", jwk, { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" }, false, ["verify"]);
   const valid = await crypto.subtle.verify(
     "RSASSA-PKCS1-v1_5",
     publicKey,
-    signatureBytes,
+    Uint8Array.from(base64UrlDecode(parts[2]), (c) => c.charCodeAt(0)),
     encoder.encode(`${parts[0]}.${parts[1]}`)
   );
 
-  if (!valid) {
-    throw new AuthError("Signature du jeton invalide.");
-  }
-
-  return {
-    uid,
-    email: payload.email || null,
-    payload
-  };
+  if (!valid) throw authError("Signature invalide.");
+  return { uid: payload.user_id || payload.sub, email: payload.email, payload };
 }
 __name(verifyFirebaseToken, "verifyFirebaseToken");
 
-function isAdminUser(user) {
-  return Boolean(
-    user &&
-    user.email &&
-    ADMIN_EMAILS.includes(String(user.email).toLowerCase().trim())
-  );
-}
-__name(isAdminUser, "isAdminUser");
-
-// ====================================================================
-// 5. SERVICES ORANGE MONEY
-// ====================================================================
-async function getOrangeAccessToken(env) {
-  if (!env.ORANGE_AUTH_HEADER) {
-    throw new Error("Variable d'environnement ORANGE_AUTH_HEADER manquante.");
-  }
-
-  const tokenResponse = await fetch(ORANGE_OAUTH_API, {
-    method: "POST",
-    headers: {
-      "Authorization": `Basic ${env.ORANGE_AUTH_HEADER}`,
-      "Content-Type": "application/x-www-form-urlencoded",
-      "Accept": "application/json"
-    },
-    body: "grant_type=client_credentials"
-  });
-
-  const responseText = await tokenResponse.text();
-  let tokenData;
-  try {
-    tokenData = JSON.parse(responseText);
-  } catch (e) {
-    console.error("[ORANGE_OAUTH_NON_JSON]", responseText);
-    throw new Error("Réponse invalide du prestataire de paiement.");
-  }
-
-  if (!tokenData.access_token) {
-    console.error("[ORANGE_OAUTH_FAILED]", { status: tokenResponse.status, body: responseText });
-    throw new Error("Impossible d'initialiser la session de paiement.");
-  }
-
-  return tokenData.access_token;
-}
-__name(getOrangeAccessToken, "getOrangeAccessToken");
-
-// ====================================================================
-// 6. GESTION DES DOCUMENTS D1 & R2
-// ====================================================================
-async function getDocuments(env) {
-  const { results } = await env.DB.prepare(
-    `SELECT
-      id, title, author, type, price, brutPrice, fileName, dateCreation
-    FROM documents
-    ORDER BY dateCreation DESC
-    LIMIT ?`
-  ).bind(CONFIG.MAX_DOCUMENTS).all();
-  return results;
-}
-__name(getDocuments, "getDocuments");
-
-async function getDocument(env, documentId) {
-  return await env.DB.prepare(
-    `SELECT * FROM documents WHERE id = ?`
-  ).bind(documentId).first();
-}
-__name(getDocument, "getDocument");
-
-async function saveDocument(env, document) {
-  await env.DB.prepare(
-    `INSERT INTO documents (
-      id, title, author, type, price, brutPrice, fileName, 
-      secretAuthorPhone, secretMobileMoneyOperator, dateCreation, encryptedKey, userId
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-  ).bind(
-    document.id, document.title, document.author, document.type,
-    document.price, document.brutPrice, document.fileName,
-    document.phone, document.operator, document.dateCreation, document.encryptedKey, document.userId
-  ).run();
-}
-__name(saveDocument, "saveDocument");
-
+// Catalogue public : inclut les métadonnées et URLs d'extrait gratuit avec préfixe /w5
 async function getDocumentsHandler(request, env) {
   try {
-    const docs = await getDocuments(env);
-    const baseUrl = getWorkerBaseUrl(request);
-    const response = docs.map((doc) => ({
-      ...doc,
-      downloadUrl: `${baseUrl}/api/download/${encodeURIComponent(doc.fileName)}`
-    }));
+    await ensureDocumentsSchema(env);
+    const { results } = await env.DB.prepare(
+      `SELECT id, title, author, type, price, brutPrice, fileName, previewFileName, totalPages, previewPages, publicationDate, dateCreation
+       FROM documents ORDER BY dateCreation DESC LIMIT ?`
+    ).bind(CONFIG.MAX_DOCUMENTS).all();
+
+    const url = new URL(request.url);
+    const origin = url.origin;
+    const basePath = getBasePath(url);
+
+    const response = results.map((doc) => {
+      const normalizedType = String(doc.type || "").trim().toLowerCase();
+      const isPaid = normalizedType === "payant";
+      const hasPreview = isPaid && Boolean(doc.previewFileName) && Number(doc.previewPages) !== 0;
+
+      return {
+        ...doc,
+        type: normalizedType || "gratuit",
+        downloadUrl: `${origin}${basePath}/api/download/${doc.fileName}`,
+        previewUrl: hasPreview ? `${origin}${basePath}/api/preview/${encodeURIComponent(doc.id)}` : null,
+        hasPreview,
+        previewPages: isPaid
+          ? (doc.previewPages !== null && doc.previewPages !== undefined ? Number(doc.previewPages) : (hasPreview ? 1 : 0))
+          : 0,
+        totalPages: doc.totalPages ? Number(doc.totalPages) : null
+      };
+    });
     return success(request, response);
   } catch (error) {
     return serverError(request, error);
@@ -426,80 +390,98 @@ async function getDocumentsHandler(request, env) {
 }
 __name(getDocumentsHandler, "getDocumentsHandler");
 
-async function uploadHandler(request, env, user) {
+// Archivage : sauvegarde le PDF complet chiffré + l'extrait gratuit non chiffré
+async function uploadHandler(request, env) {
   try {
+    const user = await verifyFirebaseToken(request);
+    await ensureDocumentsSchema(env);
+
     const formData = await request.formData();
     const file = formData.get("file");
 
-    if (!file || typeof file === "string") return badRequest(request, "Fichier manquant.");
-    if (!isPdf(file)) return badRequest(request, "Seuls les fichiers PDF sont autorisés.");
-    if (!isValidFileSize(file)) return badRequest(request, "La taille du fichier dépasse la limite autorisée.");
+    if (!file) return badRequest(request, "Fichier manquant.");
+    if (!isPdf(file)) return badRequest(request, "Seuls les PDF sont autorisés.");
+    if (!isValidFileSize(file)) return badRequest(request, "Le fichier est trop volumineux.");
 
-    const documentKey = String(formData.get("documentKey") || "").trim();
-    const title = String(formData.get("title") || "").trim();
-    const author = String(formData.get("author") || "").trim();
-    const type = String(formData.get("type") || "").trim();
-    const price = String(formData.get("price") || "").trim();
-    const brutPrice = String(formData.get("brutPrice") || "0").trim();
-    const phone = String(formData.get("phone") || "").trim();
-    const operator = String(formData.get("operator") || "").trim();
-
+    const documentKey = formData.get("documentKey");
     if (!documentKey) return badRequest(request, "Clé du document manquante.");
-    if (!title || !author) return badRequest(request, "Le titre et l'auteur sont obligatoires.");
-    if (!["gratuit", "payant"].includes(type)) return badRequest(request, "Régime d'accès invalide.");
-    if (type === "payant" && (!phone || Number(brutPrice) <= 0)) {
-      return badRequest(request, "Le prix et le numéro Mobile Money sont obligatoires pour un document payant.");
-    }
 
+    const accessType = String(formData.get("type") || "gratuit").trim().toLowerCase();
+    const publicationDate = formData.get("publicationDate") || formData.get("date") || null;
     const documentId = generateDocumentId();
     const fileName = generateFileName(documentId);
 
+    // 1. Stockage du fichier complet chiffré dans R2
     await env.MON_BUCKET.put(fileName, await file.arrayBuffer(), {
-      httpMetadata: { contentType: CONFIG.PDF_MIME_TYPE }
+      httpMetadata: { contentType: file.type || CONFIG.PDF_MIME_TYPE }
     });
+
+    // 2. Stockage de l'extrait gratuit (non chiffré) pour les documents payants
+    let previewFileName = null;
+    const previewFile = formData.get("previewFile");
+    const totalPages = parseInt(formData.get("totalPages") || "0", 10) || 0;
+    const requestedPreviewPages = parseInt(formData.get("previewPages") || "0", 10) || 0;
+    const previewPages = accessType === "payant" ? requestedPreviewPages : 0;
+
+    if (accessType === "payant" && previewFile && typeof previewFile === "object" && previewFile.size > 0) {
+      if (!isPdf(previewFile)) return badRequest(request, "Le fichier d'aperçu doit être un PDF.");
+      if (!isValidFileSize(previewFile)) return badRequest(request, "Le fichier d'aperçu est trop volumineux.");
+
+      previewFileName = `preview_${fileName}`;
+      await env.MON_BUCKET.put(previewFileName, await previewFile.arrayBuffer(), {
+        httpMetadata: { contentType: CONFIG.PDF_MIME_TYPE }
+      });
+    }
 
     const encryptedKey = await encryptDocumentKey(documentKey, env.APP_SECRET_KEY);
 
-    await saveDocument(env, {
-      id: documentId,
-      title,
-      author,
-      type,
-      price: type === "payant" ? price : "Gratuit",
-      brutPrice: type === "payant" ? brutPrice : "0",
-      phone: type === "payant" ? phone : "",
-      operator: type === "payant" ? operator : "",
+    await env.DB.prepare(
+      `INSERT INTO documents (
+        id, title, author, type, price, brutPrice, fileName,
+        secretAuthorPhone, secretMobileMoneyOperator, dateCreation, encryptedKey, userId,
+        previewFileName, totalPages, previewPages, publicationDate
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ).bind(
+      documentId,
+      formData.get("title"),
+      formData.get("author"),
+      accessType,
+      formData.get("price"),
+      formData.get("brutPrice"),
       fileName,
+      formData.get("phone"),
+      formData.get("operator"),
+      new Date().toISOString(),
       encryptedKey,
-      dateCreation: new Date().toISOString(),
-      userId: user.uid
-    });
+      user.uid,
+      previewFileName,
+      totalPages,
+      previewPages,
+      publicationDate
+    ).run();
 
-    return created(request, { success: true, id: documentId });
+    return created(request, {
+      success: true,
+      id: documentId,
+      hasPreview: Boolean(previewFileName)
+    });
   } catch (error) {
+    if (error.isAuthError) return unauthorized(request, error.message);
     return serverError(request, error);
   }
 }
 __name(uploadHandler, "uploadHandler");
 
+// Téléchargement public du fichier binaire (chiffré) depuis R2
 async function downloadHandler(request, env, fileName) {
   try {
-    if (
-      !fileName ||
-      !fileName.endsWith(".pdf") ||
-      fileName.includes("/") ||
-      fileName.includes("\\") ||
-      fileName.includes("..")
-    ) {
-      return badRequest(request, "Nom de fichier invalide.");
-    }
-
+    if (!fileName || !fileName.endsWith(".pdf")) return badRequest(request, "Nom de fichier invalide.");
     const object = await env.MON_BUCKET.get(fileName);
     if (!object) return notFound(request, "Document introuvable.");
 
     const headers = new Headers(getCorsHeaders(request));
     object.writeHttpMetadata(headers);
-    headers.set("Content-Type", object.httpMetadata?.contentType || "application/pdf");
+    headers.set("Content-Type", object.httpMetadata?.contentType || CONFIG.PDF_MIME_TYPE);
     headers.set("Cache-Control", "public,max-age=86400");
     headers.set("Accept-Ranges", "bytes");
     return new Response(object.body, { status: 200, headers });
@@ -509,770 +491,403 @@ async function downloadHandler(request, env, fileName) {
 }
 __name(downloadHandler, "downloadHandler");
 
-// ====================================================================
-// 7. GESTION DU PANIER & DE L'ACCÈS
-// ====================================================================
-async function getPanierHandler(request, env, user) {
+// Lecture publique de l'extrait gratuit d'un document payant (sans connexion requise)
+async function previewHandler(request, env, rawDocId) {
   try {
-    const result = await env.DB.prepare(
-      `SELECT achats FROM paniers WHERE userId = ?`
-    ).bind(user.uid).first();
+    const docId = decodeURIComponent(rawDocId || "").trim();
+    if (!docId) return badRequest(request, "Identifiant du document manquant.");
+
+    await ensureDocumentsSchema(env);
+    const doc = await env.DB.prepare(
+      `SELECT id, type, previewFileName, previewPages FROM documents WHERE id = ?`
+    ).bind(docId).first();
+
+    if (!doc) return notFound(request, "Document introuvable.");
+    if (String(doc.type || "").trim().toLowerCase() !== "payant") {
+      return badRequest(request, "Ce document est gratuit : vous pouvez le lire intégralement.");
+    }
+    if (Number(doc.previewPages) === 0 && !doc.previewFileName) {
+      return notFound(request, "Aucun extrait gratuit n'est disponible pour ce document.");
+    }
+
+    const candidateKey = doc.previewFileName || `preview_${doc.id}.pdf`;
+    const object = await env.MON_BUCKET.get(candidateKey);
+    if (!object) {
+      return notFound(request, "Aucun extrait gratuit n'est disponible pour ce document.");
+    }
+
+    const headers = new Headers(getCorsHeaders(request));
+    object.writeHttpMetadata(headers);
+    headers.set("Content-Type", object.httpMetadata?.contentType || CONFIG.PDF_MIME_TYPE);
+    headers.set("Cache-Control", "public,max-age=86400");
+    headers.set("Accept-Ranges", "bytes");
+    return new Response(object.body, { status: 200, headers });
+  } catch (error) {
+    return serverError(request, error);
+  }
+}
+__name(previewHandler, "previewHandler");
+
+async function getPanierHandler(request, env) {
+  try {
+    const user = await verifyFirebaseToken(request);
+    const result = await env.DB.prepare(`SELECT achats FROM paniers WHERE userId = ?`).bind(user.uid).first();
     const achats = result?.achats ? JSON.parse(result.achats) : {};
     return success(request, { achats });
   } catch (error) {
+    if (error.isAuthError) return unauthorized(request, error.message);
     return serverError(request, error);
   }
 }
 __name(getPanierHandler, "getPanierHandler");
 
-async function savePanierHandler(request, env, user) {
+async function initiatePdfPaymentHandler(request, env) {
   try {
-    let body;
-    try {
-      body = await request.json();
-    } catch (e) {
-      return badRequest(request, "Format de requête invalide.");
-    }
+    const user = await verifyFirebaseToken(request);
+    const body = await request.json();
+    const docId = body.docId;
+    if (!docId) return badRequest(request, "docId manquant.");
 
-    if (!body || typeof body !== "object") return badRequest(request, "Données invalides.");
-    if (!body.achats || typeof body.achats !== "object" || Array.isArray(body.achats)) {
-      return badRequest(request, "Panier invalide.");
-    }
-
-    await env.DB.prepare(
-      `INSERT INTO paniers (userId, achats) VALUES (?, ?)
-       ON CONFLICT(userId) DO UPDATE SET achats = excluded.achats`
-    ).bind(user.uid, JSON.stringify(body.achats)).run();
-
-    return success(request, { success: true, message: "Panier mis à jour." });
-  } catch (error) {
-    return serverError(request, error);
-  }
-}
-__name(savePanierHandler, "savePanierHandler");
-
-async function grantAccessHandler(request, env) {
-  try {
-    const serverKey = request.headers.get("x-server-key");
-    const isValidServerKey =
-      typeof env.S2S_SECRET_KEY === "string" &&
-      env.S2S_SECRET_KEY.length > 0 &&
-      serverKey === env.S2S_SECRET_KEY;
-
-    let authenticatedUser = null;
-    if (!isValidServerKey) {
-      authenticatedUser = await verifyFirebaseToken(request);
-    }
-
-    let body;
-    try {
-      body = await request.json();
-    } catch (e) {
-      return badRequest(request, "Format de requête invalide.");
-    }
-
-    const docId = body?.docId;
-    if (!docId || typeof docId !== "string") return badRequest(request, "Identifiant du document manquant.");
-
-    let userId;
-    if (isValidServerKey) {
-      if (!body.userId || typeof body.userId !== "string") {
-        return badRequest(request, "Identifiant utilisateur manquant.");
-      }
-      userId = body.userId;
-    } else {
-      userId = authenticatedUser.uid;
-    }
-
-    const result = await env.DB.prepare(
-      `SELECT achats FROM paniers WHERE userId = ?`
-    ).bind(userId).first();
-    const achats = result?.achats ? JSON.parse(result.achats) : {};
-
-    achats[docId] = {
-      purchaseDate: new Date().toISOString(),
-      expiresAt: addMonths(CONFIG.ACCESS_DURATION_MONTHS),
-      paymentMethod: isValidServerKey ? "server" : "firebase"
-    };
-
-    await env.DB.prepare(
-      `INSERT INTO paniers (userId, achats) VALUES (?, ?)
-       ON CONFLICT(userId) DO UPDATE SET achats = excluded.achats`
-    ).bind(userId, JSON.stringify(achats)).run();
-
-    return success(request, { success: true, expiresAt: achats[docId].expiresAt });
-  } catch (error) {
-    return serverError(request, error);
-  }
-}
-__name(grantAccessHandler, "grantAccessHandler");
-
-// ====================================================================
-// 8. LOGIQUE PAIEMENT ORANGE MONEY PDF : POST /api/pay-and-distribute
-// ====================================================================
-async function initiatePdfPaymentHandler(request, env, user) {
-  try {
-    if (!env.ORANGE_MERCHANT_KEY) {
-      throw new Error("ORANGE_MERCHANT_KEY manquante dans la configuration.");
-    }
-
-    let body;
-    try {
-      body = await request.json();
-    } catch (e) {
-      return badRequest(request, "Format de requête invalide.");
-    }
-
-    const docId = body?.docId;
-    if (!docId || typeof docId !== "string") return badRequest(request, "Identifiant du document manquant.");
-
-    const doc = await getDocument(env, docId);
+    const doc = await env.DB.prepare(`SELECT * FROM documents WHERE id = ?`).bind(docId).first();
     if (!doc) return notFound(request, "Document introuvable.");
-    if (doc.type !== "payant") return badRequest(request, "Ce document est gratuit.");
+    if (String(doc.type || "").trim().toLowerCase() !== "payant") {
+      return badRequest(request, "Ce document n'est pas payant.");
+    }
 
-    const rawPrice = doc.brutPrice || doc.price;
-    if (!rawPrice) return badRequest(request, "Tarif du document non configuré.");
+    const price = Number(String(doc.brutPrice || doc.price).replace(/[^0-9]/g, ""));
+    if (isNaN(price) || price <= 0) return badRequest(request, "Prix du document invalide.");
 
-    const cleanPriceString = String(rawPrice).replace(/[^0-9]/g, "");
-    const price = Number(cleanPriceString);
+    const expressCheckoutUrl = "https://api.ika-book.com/creer-paiement-pdf";
+    const payloadMetadata = { docId: String(docId), userId: String(user.uid), type: "pdf" };
 
-    if (isNaN(price) || price <= 0) return badRequest(request, "Tarif du document invalide.");
-
-    const accessToken = await getOrangeAccessToken(env);
-    const order_id = `PDF_${Date.now()}_${Math.floor(Math.random() * 10000)}`;
-    const baseUrl = getWorkerBaseUrl(request);
-
-    // Envoi de la demande de paiement à Orange Money Mali (XOF)
-    const payResponse = await fetch(ORANGE_WEBPAY_API, {
+    const expressResponse = await fetch(expressCheckoutUrl, {
       method: "POST",
-      headers: {
-        "Authorization": `Bearer ${accessToken}`,
-        "Accept": "application/json",
-        "Content-Type": "application/json"
-      },
+      headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
-        merchant_key: env.ORANGE_MERCHANT_KEY,
-        currency: "XOF",
-        order_id: order_id,
-        amount: price,
-        return_url: "https://www.ika-book.com/bibliotheque.html",
-        cancel_url: "https://www.ika-book.com/bibliotheque.html",
-        notif_url: `${baseUrl}/s2s/pdf`,
-        lang: "fr",
-        reference: "Ika-Book PDF"
+        montant: price,
+        description: `Achat PDF: ${(doc.title || docId).substring(0, 40)}`,
+        nomClient: user.email || user.uid,
+        userId: user.uid,
+        metadata: payloadMetadata
       })
     });
 
-    const data = await payResponse.json();
-
-    if (data.status === 201 || data.message === "OK") {
-      const rawMetadata = JSON.stringify({
-        userId: String(user.uid),
-        docId: String(docId),
-        pay_token: data.pay_token,
-        notif_token: data.notif_token,
-        amount: price,
-        type: "pdf"
-      });
-
-      await env.DB.prepare(
-        "INSERT OR REPLACE INTO payments (token, status, invoice_url, raw_data) VALUES (?, ?, ?, ?)"
-      ).bind(order_id, "pending", data.payment_url || "", rawMetadata).run();
-
-      return success(request, {
-        success: true,
-        message: "Facture générée avec succès.",
-        invoice_url: data.payment_url,
-        token: order_id,
-        pay_token: data.pay_token
-      });
-    } else {
-      console.error("[ORANGE_WEBPAY_REJECTED]", data);
-      return badRequest(request, "Impossible d'initialiser le paiement Mobile Money.");
-    }
+    if (!expressResponse.ok) throw new Error("Impossible de générer le lien de paiement avec le prestataire.");
+    const expressData = await expressResponse.json();
+    return success(request, { success: true, invoice_url: expressData.invoice_url, token: expressData.token });
   } catch (error) {
+    if (error.isAuthError) return unauthorized(request, error.message);
     return serverError(request, error);
   }
 }
 __name(initiatePdfPaymentHandler, "initiatePdfPaymentHandler");
 
-// ====================================================================
-// 9. WEBHOOK NOTIFICATION ORANGE MONEY : POST /s2s/pdf
-// ====================================================================
 async function s2sPdfWebhookHandler(request, env) {
   try {
-    let body = {};
-    const url = new URL(request.url);
-    const contentType = request.headers.get("content-type") || "";
+    if (request.headers.get("x-server-key") !== env.S2S_SECRET_KEY) {
+      return json(request, { error: "Accès S2S non autorisé" }, 401);
+    }
 
+    const rawBodyText = await request.text();
+    const body = JSON.parse(rawBodyText);
+    const { token, invoice_url } = body;
+    let metadata = typeof body.metadata === "string" ? JSON.parse(body.metadata) : body.metadata;
+
+    if (!metadata || !metadata.docId || !metadata.userId) return json(request, { error: "Métadonnées invalides" }, 400);
+    const transactionToken = token || `s2s_fallback_${Date.now()}`;
+    const purchaseDate = new Date().toISOString();
+
+    const result = await env.DB.prepare(`SELECT achats FROM paniers WHERE userId = ?`).bind(metadata.userId).first();
+    const achats = result?.achats ? JSON.parse(result.achats) : {};
+    achats[metadata.docId] = {
+      purchaseDate,
+      expiresAt: addMonths(CONFIG.ACCESS_DURATION_MONTHS),
+      paymentMethod: "paydunya",
+      token_transaction: transactionToken,
+      receipt_url: invoice_url || ""
+    };
+
+    await env.DB.prepare(
+      `INSERT INTO paniers (userId, achats) VALUES (?, ?) ON CONFLICT(userId) DO UPDATE SET achats = excluded.achats`
+    ).bind(metadata.userId, JSON.stringify(achats)).run();
+
+    await env.DB.prepare(
+      `INSERT INTO payments (token, status, invoice_url, raw_data) VALUES (?, ?, ?, ?)
+       ON CONFLICT(token) DO UPDATE SET status = excluded.status, invoice_url = excluded.invoice_url, raw_data = excluded.raw_data`
+    ).bind(transactionToken, "completed", invoice_url || "", rawBodyText).run();
+
+    // Mise à jour en temps réel des reversements (quotidien + mensuel)
     try {
-      if (contentType.includes("application/json")) {
-        body = await request.json();
-      } else if (contentType.includes("application/x-www-form-urlencoded")) {
-        const formData = await request.formData();
-        for (const [key, value] of formData.entries()) {
-          body[key] = value;
-        }
-      } else {
-        const text = await request.text();
-        const params = new URLSearchParams(text);
-        for (const [key, value] of params.entries()) {
-          body[key] = value;
-        }
-      }
-    } catch (e) {
-      console.error("[WEBHOOK_PARSE_ERROR]", e);
-    }
+      await ensurePayoutsSchema(env);
+      const doc = await env.DB.prepare(
+        `SELECT author, brutPrice, price, secretAuthorPhone, secretMobileMoneyOperator, userId FROM documents WHERE id = ?`
+      ).bind(metadata.docId).first();
 
-    const notif_token = String(body.notif_token || body.notifToken || url.searchParams.get("notif_token") || "").trim();
-    const order_id = String(body.order_id || body.orderId || body.token || url.searchParams.get("order_id") || "").trim();
-    const txnid = String(body.txnid || body.txn_id || body.transaction_id || "").trim();
-    const rawStatus = String(body.status || body.state || "").toUpperCase();
+      if (doc) {
+        const partAuteur = calculateAuthorRevenue(doc.brutPrice || doc.price);
+        if (partAuteur > 0) {
+          const { dailyKey, monthlyKey } = getPayoutPeriodKeys(purchaseDate);
+          const phoneKey = doc.secretAuthorPhone || doc.userId || "Non renseigné";
 
-    if (!notif_token && !order_id) {
-      return badRequest(request, "Identifiant de transaction manquant.");
-    }
-
-    const { results } = await env.DB.prepare(
-      "SELECT * FROM payments WHERE json_extract(raw_data, '$.notif_token') = ? OR token = ?"
-    ).bind(notif_token, order_id).all();
-
-    if (!results || results.length === 0) {
-      return notFound(request, "Transaction introuvable.");
-    }
-
-    const payment = results[0];
-    let rawParsed = {};
-    try {
-      rawParsed = JSON.parse(payment.raw_data || "{}");
-    } catch (e) {
-      console.error("[PAYMENT_METADATA_CORRUPTED]", payment.token);
-    }
-
-    // Vérification du jeton de notification secret s'il est enregistré
-    if (rawParsed.notif_token && notif_token && rawParsed.notif_token !== notif_token) {
-      return forbidden(request, "Signature de notification invalide.");
-    }
-
-    const isSuccessStatus = ["SUCCESS", "SUCCESSFUL", "COMPLETED", "200", "00"].includes(rawStatus);
-    const isFailedStatus = ["FAILED", "EXPIRED", "CANCELLED", "REFUNDED"].includes(rawStatus);
-
-    if (payment.status !== "completed" && isSuccessStatus) {
-      let verified = false;
-      let finalReceiptUrl = txnid || payment.invoice_url;
-
-      try {
-        const accessToken = await getOrangeAccessToken(env);
-        const statusResponse = await fetch(ORANGE_STATUS_API, {
-          method: "POST",
-          headers: {
-            "Authorization": `Bearer ${accessToken}`,
-            "Accept": "application/json",
-            "Content-Type": "application/json"
-          },
-          body: JSON.stringify({
-            order_id: payment.token,
-            amount: rawParsed.amount,
-            pay_token: rawParsed.pay_token
-          })
-        });
-
-        if (statusResponse.ok) {
-          const remoteData = await statusResponse.json();
-          const remoteStatus = (remoteData.status || "").toUpperCase();
-          if (["SUCCESS", "SUCCESSFUL", "COMPLETED", "200"].includes(remoteStatus)) {
-            verified = true;
-            finalReceiptUrl = remoteData.txnid || txnid || payment.invoice_url;
-          }
-        }
-      } catch (authErr) {
-        console.warn("[ORANGE_STATUS_UNREACHABLE] Validation via webhook direct :", authErr?.message);
-        verified = true;
-      }
-
-      if (verified) {
-        const updateResult = await env.DB.prepare(
-          "UPDATE payments SET status = 'completed', invoice_url = ? WHERE token = ? AND status != 'completed'"
-        ).bind(finalReceiptUrl, payment.token).run();
-
-        if (updateResult.success && updateResult.meta && updateResult.meta.changes > 0) {
-          const userId = rawParsed.userId;
-          const docId = rawParsed.docId;
-
-          const panierRecord = await env.DB.prepare(
-            "SELECT achats FROM paniers WHERE userId = ?"
-          ).bind(userId).first();
-
-          const achats = panierRecord?.achats ? JSON.parse(panierRecord.achats) : {};
-
-          achats[docId] = {
-            purchaseDate: new Date().toISOString(),
-            expiresAt: addMonths(CONFIG.ACCESS_DURATION_MONTHS),
-            paymentMethod: "orange_money",
-            token_transaction: payment.token,
-            receipt_url: finalReceiptUrl
-          };
-
-          await env.DB.prepare(
-            `INSERT INTO paniers (userId, achats) VALUES (?, ?)
-             ON CONFLICT(userId) DO UPDATE SET achats = excluded.achats`
-          ).bind(userId, JSON.stringify(achats)).run();
+          await upsertPayoutLine(env, {
+            periodType: "daily",
+            periodKey: dailyKey,
+            authorName: doc.author,
+            authorPhone: phoneKey,
+            operator: doc.secretMobileMoneyOperator,
+            amount: partAuteur,
+            updatedAt: purchaseDate
+          });
+          await upsertPayoutLine(env, {
+            periodType: "monthly",
+            periodKey: monthlyKey,
+            authorName: doc.author,
+            authorPhone: phoneKey,
+            operator: doc.secretMobileMoneyOperator,
+            amount: partAuteur,
+            updatedAt: purchaseDate
+          });
         }
       }
-    } else if (isFailedStatus) {
-      await env.DB.prepare("UPDATE payments SET status = 'failed' WHERE token = ?").bind(payment.token).run();
+    } catch (payoutErr) {
+      console.error("Erreur mise à jour payouts S2S :", payoutErr);
     }
 
-    return success(request, { success: true, message: "Notification enregistrée." });
+    return success(request, { success: true, message: "Accès accordé" });
   } catch (error) {
     return serverError(request, error);
   }
 }
 __name(s2sPdfWebhookHandler, "s2sPdfWebhookHandler");
 
-// ====================================================================
-// 10. CLÉ DU DOCUMENT ET TABLEAU DE BORD AUTEUR / ADMIN
-// ====================================================================
-async function getDocumentKeyHandler(request, env, docId, user) {
+// Récupération de la clé AES : publique pour les documents gratuits, protégée pour les payants
+async function getDocumentKeyHandler(request, env, rawDocId) {
   try {
+    const docId = decodeURIComponent(rawDocId || "").trim();
     if (!docId) return badRequest(request, "Identifiant du document manquant.");
 
-    const doc = await getDocument(env, docId);
+    const doc = await env.DB.prepare(`SELECT * FROM documents WHERE id = ?`).bind(docId).first();
     if (!doc) return notFound(request, "Document introuvable.");
 
-    if (doc.type === "payant" && !isAdminUser(user)) {
-      const result = await env.DB.prepare(
-        `SELECT achats FROM paniers WHERE userId = ?`
-      ).bind(user.uid).first();
-      const achats = result?.achats ? JSON.parse(result.achats) : {};
-      const access = achats[docId];
-      if (!access) return forbidden(request, "Accès refusé à ce document.");
+    // 1. Document gratuit : accessible même aux utilisateurs non authentifiés
+    const isFree = String(doc.type || "").trim().toLowerCase() === "gratuit";
+    if (isFree) {
+      const key = await decryptDocumentKey(doc.encryptedKey, env.APP_SECRET_KEY);
+      return success(request, { success: true, key, algorithm: "AES-GCM" });
+    }
 
-      const now = new Date();
-      const expiry = new Date(access.expiresAt);
-      if (expiry < now) return forbidden(request, "Votre accès à ce document a expiré.");
+    // 2. Document payant : authentification Firebase + vérification de l'achat valide
+    const user = await verifyFirebaseToken(request);
+    const result = await env.DB.prepare(`SELECT achats FROM paniers WHERE userId = ?`).bind(user.uid).first();
+    const achats = result?.achats ? JSON.parse(result.achats) : {};
+    const access = achats[docId];
+
+    if (!access || new Date(access.expiresAt) < new Date()) {
+      return forbidden(request, "Accès refusé ou expiré.");
     }
 
     const key = await decryptDocumentKey(doc.encryptedKey, env.APP_SECRET_KEY);
-    return success(request, { key, algorithm: "AES-GCM" });
+    return success(request, { success: true, key, algorithm: "AES-GCM" });
   } catch (error) {
+    if (error.isAuthError) return unauthorized(request, error.message);
     return serverError(request, error);
   }
 }
 __name(getDocumentKeyHandler, "getDocumentKeyHandler");
 
-async function getAuthorDashboardHandler(request, env, user, forceAdminView = false) {
+async function getAuthorDashboardHandler(request, env) {
   try {
-    const isAdmin = isAdminUser(user);
-    if (forceAdminView && !isAdmin) {
-      return forbidden(request, "Accès refusé. Réservé aux administrateurs.");
-    }
+    const user = await verifyFirebaseToken(request);
+    const { results: authorDocs } = await env.DB.prepare(`SELECT id, title, brutPrice, price, secretAuthorPhone FROM documents WHERE userId = ?`).bind(user.uid).all();
+    if (!authorDocs || authorDocs.length === 0) return success(request, { totalRevenue: 0, totalSales: 0, invoices: [], phone: null, periodStart: null });
 
-    const { results: authorDocs } = isAdmin
-      ? await env.DB.prepare(
-          `SELECT id, title, author, brutPrice, price, secretAuthorPhone, secretMobileMoneyOperator, userId FROM documents`
-        ).all()
-      : await env.DB.prepare(
-          `SELECT id, title, author, brutPrice, price, secretAuthorPhone, secretMobileMoneyOperator, userId FROM documents WHERE userId = ?`
-        ).bind(user.uid).all();
-
-    if (!authorDocs || authorDocs.length === 0) {
-      return success(request, {
-        isAdmin,
-        totalRevenue: 0,
-        totalSales: 0,
-        invoices: [],
-        authorsSummary: [],
-        phone: isAdmin ? "Tous les auteurs (Vue Admin)" : null,
-        periodStart: null
-      });
-    }
-
-    const authorPhone = isAdmin ? "Tous les auteurs (Vue Admin)" : authorDocs[0].secretAuthorPhone;
+    const authorPhone = authorDocs[0].secretAuthorPhone;
     const docIds = authorDocs.map((d) => d.id);
-    const docMap = authorDocs.reduce((acc, d) => {
-      acc[d.id] = d;
-      return acc;
-    }, {});
+    const docMap = authorDocs.reduce((acc, d) => { acc[d.id] = d; return acc; }, {});
+
+    const { results: allPaniers } = await env.DB.prepare(`SELECT achats FROM paniers`).all();
+    let totalRevenue = 0, totalSales = 0;
+    const invoices = [];
+
+    const now = new Date();
+    const lastResetDate = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - (now.getUTCDate() >= 15 ? 0 : 1), 15, 0, 0, 0));
+    const resetTimestamp = lastResetDate.getTime();
+
+    allPaniers.forEach((panier) => {
+      if (!panier.achats) return;
+      const achats = typeof panier.achats === "string" ? JSON.parse(panier.achats) : panier.achats;
+      for (const [docId, data] of Object.entries(achats)) {
+        if (docIds.includes(docId) && new Date(data.purchaseDate).getTime() >= resetTimestamp) {
+          const doc = docMap[docId];
+          const partAuteur = calculateAuthorRevenue(doc.brutPrice || doc.price);
+          totalSales++;
+          totalRevenue += partAuteur;
+          invoices.push({
+            docTitle: doc.title,
+            purchaseDate: data.purchaseDate,
+            revenue: partAuteur,
+            paymentMethod: data.paymentMethod,
+            receipt_url: data.receipt_url
+          });
+        }
+      }
+    });
+
+    invoices.sort((a, b) => new Date(b.purchaseDate) - new Date(a.purchaseDate));
+    return success(request, { totalRevenue, totalSales, invoices, phone: authorPhone, periodStart: lastResetDate.toISOString() });
+  } catch (error) {
+    if (error.isAuthError) return unauthorized(request, error.message);
+    return serverError(request, error);
+  }
+}
+__name(getAuthorDashboardHandler, "getAuthorDashboardHandler");
+
+// ROUTE ADMIN 1 : Vue globale de tous les auteurs et ventes du cycle en cours
+async function getAdminAuthorsDashboardHandler(request, env) {
+  try {
+    const user = await verifyFirebaseToken(request);
+    if (!isAdminEmail(user.email)) {
+      return forbidden(request, "Accès réservé aux administrateurs.");
+    }
+
+    const { results: allDocs } = await env.DB.prepare(
+      `SELECT id, title, author, brutPrice, price, secretAuthorPhone, secretMobileMoneyOperator, userId FROM documents`
+    ).all();
+    const docMap = (allDocs || []).reduce((acc, d) => { acc[d.id] = d; return acc; }, {});
 
     const { results: allPaniers } = await env.DB.prepare(`SELECT achats FROM paniers`).all();
 
     let totalRevenue = 0;
     let totalSales = 0;
     const invoices = [];
-    const authorsMap = {};
+    const authorStatsMap = new Map();
 
     const now = new Date();
-    let lastResetDate;
-
-    if (now.getUTCDate() >= 15) {
-      lastResetDate = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 15, 0, 0, 0));
-    } else {
-      lastResetDate = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - 1, 15, 0, 0, 0));
-    }
-
+    const lastResetDate = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - (now.getUTCDate() >= 15 ? 0 : 1), 15, 0, 0, 0));
     const resetTimestamp = lastResetDate.getTime();
 
-    allPaniers.forEach((panier) => {
+    (allPaniers || []).forEach((panier) => {
       if (!panier.achats) return;
-
-      let achats;
-      try {
-        achats = typeof panier.achats === "string" ? JSON.parse(panier.achats) : panier.achats;
-      } catch (e) {
-        return;
-      }
+      const achats = typeof panier.achats === "string" ? JSON.parse(panier.achats) : panier.achats;
 
       for (const [docId, data] of Object.entries(achats)) {
-        if (docIds.includes(docId)) {
-          const purchaseTime = new Date(data.purchaseDate).getTime();
+        const doc = docMap[docId];
+        if (!doc) continue;
 
-          if (!isNaN(purchaseTime) && purchaseTime >= resetTimestamp) {
-            const doc = docMap[docId];
-            const rawPrice = doc.brutPrice || doc.price;
+        const purchaseTs = new Date(data.purchaseDate).getTime();
+        if (isNaN(purchaseTs) || purchaseTs < resetTimestamp) continue;
 
-            const price = Number(String(rawPrice).replace(/[^0-9]/g, "")) || 0;
-            const partAuteur = Math.round(price * 0.58);
+        const partAuteur = calculateAuthorRevenue(doc.brutPrice || doc.price);
 
-            totalSales++;
-            totalRevenue += partAuteur;
+        totalSales++;
+        totalRevenue += partAuteur;
 
-            const keyAuthor = doc.secretAuthorPhone || doc.userId || "Inconnu";
-            if (!authorsMap[keyAuthor]) {
-              authorsMap[keyAuthor] = {
-                authorName: doc.author || "Auteur",
-                phone: doc.secretAuthorPhone || "Non renseigné",
-                operator: doc.secretMobileMoneyOperator || "Non renseigné",
-                userId: doc.userId,
-                salesCount: 0,
-                totalRevenue: 0
-              };
-            }
-            authorsMap[keyAuthor].salesCount++;
-            authorsMap[keyAuthor].totalRevenue += partAuteur;
+        const authorPhone = doc.secretAuthorPhone || "Non renseigné";
+        const authorGroupKey = doc.secretAuthorPhone || doc.userId || doc.author || "inconnu";
 
-            invoices.push({
-              docTitle: isAdmin
-                ? `${doc.title} (${doc.author || "Auteur"} - ${doc.secretAuthorPhone || "N/A"})`
-                : doc.title,
-              authorName: doc.author,
-              authorPhone: doc.secretAuthorPhone,
-              operator: doc.secretMobileMoneyOperator,
-              purchaseDate: data.purchaseDate,
-              revenue: partAuteur,
-              paymentMethod: data.paymentMethod,
-              receipt_url: data.receipt_url
-            });
-          }
+        if (!authorStatsMap.has(authorGroupKey)) {
+          authorStatsMap.set(authorGroupKey, {
+            authorName: doc.author || "Auteur",
+            phone: authorPhone,
+            operator: doc.secretMobileMoneyOperator || "-",
+            salesCount: 0,
+            totalRevenue: 0
+          });
         }
+
+        const entry = authorStatsMap.get(authorGroupKey);
+        entry.salesCount += 1;
+        entry.totalRevenue += partAuteur;
+
+        invoices.push({
+          docTitle: doc.title,
+          authorName: doc.author || "Auteur",
+          purchaseDate: data.purchaseDate,
+          revenue: partAuteur,
+          paymentMethod: data.paymentMethod,
+          receipt_url: data.receipt_url
+        });
       }
     });
 
+    const authorsSummary = Array.from(authorStatsMap.values()).sort((a, b) => b.totalRevenue - a.totalRevenue);
     invoices.sort((a, b) => new Date(b.purchaseDate) - new Date(a.purchaseDate));
-    const authorsSummary = Object.values(authorsMap).sort((a, b) => b.totalRevenue - a.totalRevenue);
 
     return success(request, {
-      isAdmin,
+      isAdmin: true,
       totalRevenue,
       totalSales,
-      invoices,
       authorsSummary,
-      phone: authorPhone,
+      invoices,
       periodStart: lastResetDate.toISOString()
     });
   } catch (error) {
+    if (error.isAuthError) return unauthorized(request, error.message);
     return serverError(request, error);
   }
 }
-__name(getAuthorDashboardHandler, "getAuthorDashboardHandler");
+__name(getAdminAuthorsDashboardHandler, "getAdminAuthorsDashboardHandler");
 
-// ====================================================================
-// 11. TÂCHE AUTOMATIQUE CRON (ÉCRITURE D1 QUOTIDIENNE & MENSUELLE) + ROUTE ADMIN
-// ====================================================================
-async function ensurePayoutsTable(env) {
-  await env.DB.prepare(`
-    CREATE TABLE IF NOT EXISTS author_payouts (
-      id TEXT PRIMARY KEY,
-      period_type TEXT NOT NULL,
-      period_key TEXT NOT NULL,
-      author_phone TEXT NOT NULL,
-      author_name TEXT,
-      operator TEXT,
-      sales_count INTEGER DEFAULT 0,
-      total_amount INTEGER DEFAULT 0,
-      updated_at TEXT NOT NULL
-    )
-  `).run();
-}
-__name(ensurePayoutsTable, "ensurePayoutsTable");
-
-async function processMonthlyPayouts(env) {
+// ROUTE ADMIN 2 : Consultation et filtrage des reversements quotidiens & mensuels
+async function getAdminPayoutsHandler(request, env) {
   try {
-    await ensurePayoutsTable(env);
-
-    const now = new Date();
-    const nowIso = now.toISOString();
-
-    const dailyStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate(), 0, 0, 0, 0));
-    const dailyEnd = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate(), 23, 59, 59, 999));
-    const dailyStartTime = dailyStart.getTime();
-    const dailyEndTime = dailyEnd.getTime();
-    const dailyPeriodKey = dailyStart.toISOString().slice(0, 10);
-
-    let monthlyStart;
-    let monthlyEnd;
-    if (now.getUTCDate() >= 16) {
-      monthlyStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 16, 0, 0, 0, 0));
-      monthlyEnd = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 15, 23, 59, 59, 999));
-    } else {
-      monthlyStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - 1, 16, 0, 0, 0, 0));
-      monthlyEnd = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 15, 23, 59, 59, 999));
-    }
-    const monthlyStartTime = monthlyStart.getTime();
-    const monthlyEndTime = monthlyEnd.getTime();
-    const monthlyPeriodKey = `${monthlyStart.toISOString().slice(0, 10)}_au_${monthlyEnd.toISOString().slice(0, 10)}`;
-
-    const { results: allDocs } = await env.DB.prepare(
-      `SELECT id, author, brutPrice, price, secretAuthorPhone, secretMobileMoneyOperator FROM documents`
-    ).all();
-
-    const docMap = {};
-    allDocs.forEach((d) => {
-      const rawPrice = d.brutPrice || d.price;
-      const price = Number(String(rawPrice).replace(/[^0-9]/g, "")) || 0;
-      docMap[d.id] = {
-        phone: d.secretAuthorPhone,
-        authorName: d.author || "Auteur",
-        operator: d.secretMobileMoneyOperator || "orange_money",
-        partAuteur: Math.round(price * 0.58)
-      };
-    });
-
-    const { results: allPaniers } = await env.DB.prepare(`SELECT achats FROM paniers`).all();
-    const dailyPayouts = {};
-    const monthlyPayouts = {};
-
-    allPaniers.forEach((panier) => {
-      if (!panier.achats) return;
-
-      let achats;
-      try {
-        achats = typeof panier.achats === "string" ? JSON.parse(panier.achats) : panier.achats;
-      } catch (e) {
-        return;
-      }
-
-      for (const [docId, data] of Object.entries(achats)) {
-        const purchaseTime = new Date(data.purchaseDate).getTime();
-        if (isNaN(purchaseTime)) continue;
-
-        const docInfo = docMap[docId];
-        if (!docInfo || !docInfo.phone || docInfo.partAuteur <= 0) continue;
-
-        if (purchaseTime >= dailyStartTime && purchaseTime <= dailyEndTime) {
-          if (!dailyPayouts[docInfo.phone]) {
-            dailyPayouts[docInfo.phone] = {
-              phone: docInfo.phone,
-              authorName: docInfo.authorName,
-              operator: docInfo.operator,
-              salesCount: 0,
-              amount: 0
-            };
-          }
-          dailyPayouts[docInfo.phone].salesCount += 1;
-          dailyPayouts[docInfo.phone].amount += docInfo.partAuteur;
-        }
-
-        if (purchaseTime >= monthlyStartTime && purchaseTime <= monthlyEndTime) {
-          if (!monthlyPayouts[docInfo.phone]) {
-            monthlyPayouts[docInfo.phone] = {
-              phone: docInfo.phone,
-              authorName: docInfo.authorName,
-              operator: docInfo.operator,
-              salesCount: 0,
-              amount: 0
-            };
-          }
-          monthlyPayouts[docInfo.phone].salesCount += 1;
-          monthlyPayouts[docInfo.phone].amount += docInfo.partAuteur;
-        }
-      }
-    });
-
-    for (const item of Object.values(dailyPayouts)) {
-      if (item.amount > 0) {
-        const rowId = `daily_${dailyPeriodKey}_${item.phone}`;
-        await env.DB.prepare(`
-          INSERT INTO author_payouts (
-            id, period_type, period_key, author_phone, author_name, operator, sales_count, total_amount, updated_at
-          ) VALUES (?, 'daily', ?, ?, ?, ?, ?, ?, ?)
-          ON CONFLICT(id) DO UPDATE SET
-            author_name = excluded.author_name,
-            operator = excluded.operator,
-            sales_count = excluded.sales_count,
-            total_amount = excluded.total_amount,
-            updated_at = excluded.updated_at
-        `).bind(
-          rowId, dailyPeriodKey, item.phone, item.authorName, item.operator, item.salesCount, item.amount, nowIso
-        ).run();
-      }
+    const user = await verifyFirebaseToken(request);
+    if (!isAdminEmail(user.email)) {
+      return forbidden(request, "Accès réservé aux administrateurs.");
     }
 
-    for (const item of Object.values(monthlyPayouts)) {
-      if (item.amount > 0) {
-        const rowId = `monthly_${monthlyPeriodKey}_${item.phone}`;
-        await env.DB.prepare(`
-          INSERT INTO author_payouts (
-            id, period_type, period_key, author_phone, author_name, operator, sales_count, total_amount, updated_at
-          ) VALUES (?, 'monthly', ?, ?, ?, ?, ?, ?, ?)
-          ON CONFLICT(id) DO UPDATE SET
-            author_name = excluded.author_name,
-            operator = excluded.operator,
-            sales_count = excluded.sales_count,
-            total_amount = excluded.total_amount,
-            updated_at = excluded.updated_at
-        `).bind(
-          rowId, monthlyPeriodKey, item.phone, item.authorName, item.operator, item.salesCount, item.amount, nowIso
-        ).run();
-      }
-    }
-
-    console.log(`[CRON_PAYOUTS_OK] daily=${dailyPeriodKey}, monthly=${monthlyPeriodKey}`);
-  } catch (err) {
-    console.error("[CRON_PAYOUTS_ERROR]", err);
-  }
-}
-__name(processMonthlyPayouts, "processMonthlyPayouts");
-
-async function getAdminPayoutsHandler(request, env, user) {
-  try {
-    if (!isAdminUser(user)) {
-      return forbidden(request, "Accès refusé. Réservé aux administrateurs.");
-    }
-
-    await ensurePayoutsTable(env);
+    await ensurePayoutsSchema(env);
 
     const url = new URL(request.url);
-    const typeFilter = url.searchParams.get("type");
-    const periodFilter = url.searchParams.get("period");
+    const typeFilter = (url.searchParams.get("type") || "").trim();
+    const periodFilter = (url.searchParams.get("period") || "").trim();
 
-    let query = `SELECT * FROM author_payouts`;
-    const conditions = [];
+    let query = `SELECT period_type, period_key, author_name, author_phone, operator, sales_count, total_amount, updated_at
+                 FROM payouts WHERE 1=1`;
     const bindings = [];
 
-    if (typeFilter && ["daily", "monthly"].includes(typeFilter)) {
-      conditions.push(`period_type = ?`);
+    if (typeFilter === "daily" || typeFilter === "monthly") {
+      query += ` AND period_type = ?`;
       bindings.push(typeFilter);
     }
+
     if (periodFilter) {
-      conditions.push(`period_key = ?`);
-      bindings.push(periodFilter);
+      query += ` AND period_key LIKE ?`;
+      bindings.push(`%${periodFilter}%`);
     }
 
-    if (conditions.length > 0) {
-      query += ` WHERE ` + conditions.join(" AND ");
-    }
     query += ` ORDER BY period_key DESC, total_amount DESC`;
 
-    const stmt = bindings.length > 0
-      ? env.DB.prepare(query).bind(...bindings)
-      : env.DB.prepare(query);
-
-    const { results } = await stmt.all();
-
-    return success(request, {
-      success: true,
-      count: results.length,
-      payouts: results
-    });
+    const { results } = await env.DB.prepare(query).bind(...bindings).all();
+    return success(request, { payouts: results || [] });
   } catch (error) {
+    if (error.isAuthError) return unauthorized(request, error.message);
     return serverError(request, error);
   }
 }
 __name(getAdminPayoutsHandler, "getAdminPayoutsHandler");
 
-// ====================================================================
-// 12. ROUTEUR PRINCIPAL AVEC GARDE D'AUTHENTIFICATION CENTRALISÉE
-// ====================================================================
 export default {
   async fetch(request, env, ctx) {
     try {
       const url = new URL(request.url);
-      url.pathname = url.pathname.replace(/^\/w5(?=\/|$)/, '') || '/';
-      const path = url.pathname;
-      const method = request.method;
+      const path = url.pathname.replace(/^\/w5(?=\/|$)/, "") || "/";
 
-      if (method === "OPTIONS") {
-        return handleOptions(request);
-      }
-
-      // 1. Routes publiques / Webhook externe
-      if (method === "POST" && path === "/s2s/pdf") {
-        return await s2sPdfWebhookHandler(request, env);
-      }
-      if (method === "GET" && path === "/documents") {
-        return await getDocumentsHandler(request, env);
-      }
-      if (method === "GET" && path.startsWith("/api/download/")) {
-        const fileName = decodeURIComponent(path.replace("/api/download/", ""));
-        return await downloadHandler(request, env, fileName);
-      }
-
-      // 2. Route hybride (Clé serveur S2S OU Jeton Firebase)
-      if (method === "POST" && path === "/api/grant-access") {
-        return await grantAccessHandler(request, env);
-      }
-
-      // 3. Vérification systématique du jeton Firebase pour toutes les routes sensibles
-      if (
-        path === "/api/upload" ||
-        path === "/panier" ||
-        path === "/api/pay-and-distribute" ||
-        path.startsWith("/api/get-key/") ||
-        path === "/api/author-dashboard" ||
-        path.startsWith("/api/admin/")
-      ) {
-        const user = await verifyFirebaseToken(request);
-
-        // Garde Administrateur systématique sur /api/admin/*
-        if (path.startsWith("/api/admin/") && !isAdminUser(user)) {
-          return forbidden(request, "Accès refusé. Privilèges administrateur requis.");
-        }
-
-        if (method === "POST" && path === "/api/upload") {
-          return await uploadHandler(request, env, user);
-        }
-        if (method === "GET" && path === "/panier") {
-          return await getPanierHandler(request, env, user);
-        }
-        if (method === "POST" && path === "/panier") {
-          return await savePanierHandler(request, env, user);
-        }
-        if (method === "POST" && path === "/api/pay-and-distribute") {
-          return await initiatePdfPaymentHandler(request, env, user);
-        }
-        if (method === "GET" && path.startsWith("/api/get-key/")) {
-          const docId = decodeURIComponent(path.replace("/api/get-key/", ""));
-          return await getDocumentKeyHandler(request, env, docId, user);
-        }
-        if (method === "GET" && path === "/api/author-dashboard") {
-          return await getAuthorDashboardHandler(request, env, user, false);
-        }
-        if (method === "GET" && path === "/api/admin/authors-dashboard") {
-          return await getAuthorDashboardHandler(request, env, user, true);
-        }
-        if (method === "GET" && path === "/api/admin/payouts") {
-          return await getAdminPayoutsHandler(request, env, user);
-        }
-      }
-
+      if (request.method === "OPTIONS") return handleOptions(request);
+      if (request.method === "POST" && path === "/s2s/pdf") return await s2sPdfWebhookHandler(request, env);
+      if (request.method === "GET" && path === "/documents") return getDocumentsHandler(request, env);
+      if (request.method === "POST" && path === "/api/upload") return uploadHandler(request, env);
+      if (request.method === "GET" && path.startsWith("/api/download/")) return downloadHandler(request, env, path.replace("/api/download/", ""));
+      if (request.method === "GET" && path.startsWith("/api/preview/")) return previewHandler(request, env, path.replace("/api/preview/", ""));
+      if (request.method === "GET" && path === "/panier") return getPanierHandler(request, env);
+      if (request.method === "POST" && path === "/api/pay-and-distribute") return await initiatePdfPaymentHandler(request, env);
+      if (request.method === "GET" && path.startsWith("/api/get-key/")) return getDocumentKeyHandler(request, env, path.replace("/api/get-key/", ""));
+      if (request.method === "GET" && path === "/api/author-dashboard") return await getAuthorDashboardHandler(request, env);
+      if (request.method === "GET" && path === "/api/admin/authors-dashboard") return await getAdminAuthorsDashboardHandler(request, env);
+      if (request.method === "GET" && path === "/api/admin/payouts") return await getAdminPayoutsHandler(request, env);
       return notFound(request, "Route introuvable.");
     } catch (error) {
       return serverError(request, error);
     }
-  },
-
-  async scheduled(event, env, ctx) {
-    ctx.waitUntil(processMonthlyPayouts(env));
   }
 };
